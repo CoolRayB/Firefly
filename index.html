@@ -1,0 +1,549 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<link rel="icon" href="data:,">
+<title>firefly — UH-60 walkthrough</title>
+<style>
+  * { margin: 0; padding: 0; box-sizing: border-box; }
+  body { background: #0b0d12; color: #e8eaf0; overflow: hidden;
+         font-family: ui-monospace, Menlo, Consolas, monospace; }
+
+  #scene { position: fixed; inset: 0; }
+
+  #loader {
+    position: fixed; inset: 0; z-index: 10;
+    background: #0b0d12;
+    display: flex; flex-direction: column; align-items: center; justify-content: center;
+    gap: 18px; transition: opacity 0.6s;
+  }
+  #loader.hidden { opacity: 0; pointer-events: none; }
+  #loader .bar { width: 220px; height: 4px; background: #232836; border-radius: 2px; overflow: hidden; }
+  #loader .bar div { width: 0%; height: 100%; background: #ff5a00; transition: width 0.2s; }
+  #loader .pct { font-size: 0.75rem; color: #8a91a3; letter-spacing: 0.15em; }
+
+  #waypoints {
+    position: fixed; right: 20px; bottom: 20px; z-index: 5;  /* bottom right */
+    display: none;                                           /* hidden until intro done */
+    flex-direction: column; gap: 8px;
+    align-items: flex-end;
+  }
+  #waypoints.visible { display: flex; }
+  #waypoints button {
+    background: rgba(18, 21, 29, 0.75); color: #e8eaf0;
+    border: 1px solid #232836; padding: 10px 16px;
+    font: inherit; font-size: 0.8rem; text-align: right;
+    cursor: pointer; border-radius: 8px;
+    transition: border-color 0.2s, color 0.2s;
+  }
+  #waypoints button:hover { border-color: #ff5a00; color: #ff5a00; }
+  #waypoints button.active { border-color: #ff5a00; color: #ff5a00; }
+
+  #hint {
+    position: fixed; top: 20px; left: 20px; z-index: 5;
+    font-size: 0.72rem; color: #e8eaf0; letter-spacing: 0.1em;
+    line-height: 1.8;
+    text-shadow: 0 1px 2px rgba(0,0,0,0.6);
+  }
+  #mode {
+    position: fixed; top: 20px; right: 20px; z-index: 5;
+    font-size: 0.72rem; color: #ff5a00; letter-spacing: 0.15em;
+    border: 1px solid #ff5a00; padding: 6px 12px; border-radius: 8px;
+    background: rgba(18, 21, 29, 0.75);
+  }
+</style>
+<!-- Import map: resolves "three" imports from the CDN -->
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/",
+    "gsap": "https://cdn.jsdelivr.net/npm/gsap@3.12.5/index.min.js"
+  }
+}
+</script>
+</head>
+<body>
+
+<canvas id="scene"></canvas>
+
+<div id="loader">
+  <div class="bar"><div id="bar-fill"></div></div>
+  <div class="pct" id="pct">LOADING 0%</div>
+</div>
+
+<div id="hint">SCROLL TO SPIN UP THE ROTOR</div>
+<div id="mode">ENGINES: OFF</div>
+<div id="waypoints"></div>
+
+<script type="module">
+import * as THREE from 'three';
+import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { Sky } from 'three/addons/objects/Sky.js';
+import gsap from 'gsap';
+
+/* ------------------------------------------------------------------
+   1. SCENE SETUP — renderer, sky, grass ground, lights
+------------------------------------------------------------------ */
+const canvas = document.getElementById('scene');
+const renderer = new THREE.WebGLRenderer({ canvas, antialias: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.setSize(innerWidth, innerHeight);
+renderer.toneMapping = THREE.ACESFilmicToneMapping;
+renderer.toneMappingExposure = 0.9;
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+
+const scene = new THREE.Scene();
+scene.fog = new THREE.Fog(0xbfd0dc, 80, 320);
+
+// --- Sky dome (procedural atmosphere)
+const sky = new Sky();
+sky.scale.setScalar(45000);
+const skyUniforms = sky.material.uniforms;
+skyUniforms['turbidity'].value = 6;
+skyUniforms['rayleigh'].value = 1.6;
+skyUniforms['mieCoefficient'].value = 0.004;
+skyUniforms['mieDirectionalG'].value = 0.85;
+const sunDir = new THREE.Vector3()
+  .setFromSphericalCoords(1, THREE.MathUtils.degToRad(62), THREE.MathUtils.degToRad(140));
+skyUniforms['sunPosition'].value.copy(sunDir);
+scene.add(sky);
+
+const camera = new THREE.PerspectiveCamera(55, innerWidth / innerHeight, 0.1, 4000);
+
+const controls = new OrbitControls(camera, canvas);
+controls.enableDamping = true;
+controls.dampingFactor = 0.06;
+
+scene.add(new THREE.HemisphereLight(0xcfe4ff, 0x556633, 0.7));
+const sun = new THREE.DirectionalLight(0xfff4e0, 2.4);
+sun.position.copy(sunDir).multiplyScalar(80);
+sun.castShadow = true;
+sun.shadow.mapSize.set(2048, 2048);
+sun.shadow.camera.left = -30;
+sun.shadow.camera.right = 30;
+sun.shadow.camera.top = 30;
+sun.shadow.camera.bottom = -30;
+sun.shadow.camera.near = 10;
+sun.shadow.camera.far = 200;
+sun.shadow.bias = -0.0005;
+scene.add(sun);
+
+// --- Grass ground (procedural)
+function makeGrassTexture() {
+  const c = document.createElement('canvas');
+  c.width = c.height = 256;
+  const ctx = c.getContext('2d');
+  ctx.fillStyle = '#4a6b2a';
+  ctx.fillRect(0, 0, 256, 256);
+  for (let i = 0; i < 9000; i++) {
+    const g = 90 + Math.random() * 70;
+    const r = 40 + Math.random() * 40;
+    ctx.fillStyle = `rgb(${r | 0},${g | 0},${(g * 0.45) | 0})`;
+    ctx.fillRect(Math.random() * 256, Math.random() * 256, 2, 2);
+  }
+  const t = new THREE.CanvasTexture(c);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.repeat.set(60, 60);
+  return t;
+}
+const ground = new THREE.Mesh(
+  new THREE.CircleGeometry(250, 64),
+  new THREE.MeshStandardMaterial({ map: makeGrassTexture(), roughness: 1 })
+);
+ground.rotation.x = -Math.PI / 2;
+ground.receiveShadow = true;
+scene.add(ground);
+
+window.camera = camera;
+window.controls = controls;
+
+/* ------------------------------------------------------------------
+   2. LOADING PROGRESS
+------------------------------------------------------------------ */
+const manager = new THREE.LoadingManager();
+manager.onProgress = (_url, loaded, total) => {
+  const pct = Math.round((loaded / total) * 100);
+  document.getElementById('bar-fill').style.width = pct + '%';
+  document.getElementById('pct').textContent = 'LOADING ' + pct + '%';
+};
+manager.onLoad = () => {
+  document.getElementById('loader').classList.add('hidden');
+};
+
+/* ------------------------------------------------------------------
+   3. MODEL LOAD + ROTOR MOUNTING
+   Confirmed via R-cycling by you:
+     Object_10 = MAIN rotor  → spins around world Y (horizontal sweep)
+     Object_4  = TAIL rotor  → spins around world X (vertical plane)
+
+   KEY FIX for the "blades going down" bug: pivots are now added to
+   the SCENE ROOT, not to the mesh's parent node. Sketchfab exports
+   nest meshes under nodes with baked rotations, so a pivot inside
+   such a node inherits a tilted local axis — "rotation.y" there was
+   a tilted axis in world space. Scene-rooted pivots keep
+   pivot.rotation.y == world Y exactly.
+------------------------------------------------------------------ */
+let helicopter = null;
+let mainRotorPivot = null;   // spun around its local Y  (== world Y)
+let tailRotorPivot = null;   // spun around its local X  (== world X)
+
+const MAIN_ROTOR_NAME = 'Object_10';
+const TAIL_ROTOR_NAME = 'Object_4';
+
+const MODEL_URL = 'assets/blackhawk/scene.gltf';
+const DIFFUSE_URL = 'assets/blackhawk/textures/UH60M_diffuse.png';
+
+const texLoader = new THREE.TextureLoader(manager);
+let fallbackMaterial = null;
+
+function ensureFallbackMaterial() {
+  if (!fallbackMaterial) {
+    fallbackMaterial = new THREE.MeshStandardMaterial({
+      color: 0xffffff,
+      roughness: 0.7,
+      metalness: 0.25,
+    });
+    const map = texLoader.load(DIFFUSE_URL);
+    map.flipY = false;             // glTF textures expect this
+    fallbackMaterial.map = map;
+  }
+  return fallbackMaterial;
+}
+
+// Mount a mesh on a world-aligned pivot placed at its bbox center.
+// attach() preserves the mesh's world transform, so the model doesn't
+// visibly move — it just becomes rotatable around that point.
+function mountOnWorldPivot(mesh) {
+  const box = new THREE.Box3().setFromObject(mesh);
+  const center = box.getCenter(new THREE.Vector3());
+
+  const pivot = new THREE.Group();
+  pivot.position.copy(center);
+  scene.add(pivot);        // SCENE root → pivot local axes == world axes
+  pivot.attach(mesh);      // reparent, world transform preserved
+  return pivot;
+}
+
+const loader = new GLTFLoader(manager);
+loader.load(MODEL_URL, (gltf) => {
+  helicopter = gltf.scene;
+
+  // Scale first, THEN measure in world space, THEN place on the ground.
+  const box0 = new THREE.Box3().setFromObject(helicopter);
+  const size0 = box0.getSize(new THREE.Vector3());
+  const scale = 20 / Math.max(size0.x, size0.y, size0.z);
+  helicopter.scale.setScalar(scale);
+
+  const box = new THREE.Box3().setFromObject(helicopter);
+  const center = box.getCenter(new THREE.Vector3());
+  helicopter.position.x -= center.x;
+  helicopter.position.z -= center.z;
+  helicopter.position.y -= box.min.y;   // lowest point rests on ground
+
+  scene.add(helicopter);
+  scene.updateMatrixWorld(true);
+  window.helicopter = helicopter;
+
+  helicopter.traverse((node) => {
+    if (node.isMesh) {
+      node.castShadow = true;
+
+      const mats = Array.isArray(node.material) ? node.material : [node.material];
+      const hasMap = mats.some((m) => m && m.map);
+      if (!hasMap) node.material = ensureFallbackMaterial();
+    }
+  });
+
+  // Mount the confirmed rotor meshes.
+  let mainMesh = null, tailMesh = null;
+  helicopter.traverse((node) => {
+    if (!node.isMesh) return;
+    if (node.name === MAIN_ROTOR_NAME) mainMesh = node;
+    if (node.name === TAIL_ROTOR_NAME) tailMesh = node;
+  });
+
+  if (mainMesh) {
+    mainRotorPivot = mountOnWorldPivot(mainMesh);
+    console.log('%c MAIN ROTOR mounted: ' + MAIN_ROTOR_NAME + ' (spins on world Y)',
+                'color:#ff5a00;font-weight:bold');
+  } else {
+    console.warn('Main rotor mesh "' + MAIN_ROTOR_NAME + '" not found in this model.');
+  }
+  if (tailMesh) {
+    tailRotorPivot = mountOnWorldPivot(tailMesh);
+    console.log('%c TAIL ROTOR mounted: ' + TAIL_ROTOR_NAME + ' (spins on world X)',
+                'color:#ff5a00;font-weight:bold');
+  } else {
+    console.warn('Tail rotor mesh "' + TAIL_ROTOR_NAME + '" not found in this model.');
+  }
+});
+
+/* ------------------------------------------------------------------
+   4. ROTOR STATE — persistent throttle with spin-up inertia
+------------------------------------------------------------------ */
+const ROTOR_FULL_SPEED = 28;          // main rotor rad/s once spun up
+const TAIL_SPEED_MULT  = 5;           // tail rotor spins ~5x faster
+let throttle = 0;                     // 0 = parked, 1 = full
+let rotorSpeed = 0;
+
+/* ------------------------------------------------------------------
+   5. WAYPOINTS
+      Front and Tail rotor stations face the center [0,5,0].
+      Index 0 (Overview) is the orbit-mode case.
+------------------------------------------------------------------ */
+const WAYPOINTS = [
+  { name: 'Overview',    pos: [0, 31.6, -4],       look: [0, 5, 0] },
+  { name: 'Front',       pos: [-1.3, 0.4, 11.4],   look: [0, 5, 0] },
+  { name: 'Gunner seat', pos: [-0.8, 1.9, 4.7],    look: [-5.7, 1, 4.7] },
+  { name: 'Cargo bay',   pos: [0.1, 1.5, 2.1],     look: [-0.2, 1.9, 7.1] },
+  { name: 'Tail rotor',  pos: [0.2, 6.7, -13.6],   look: [0, 5, 0] },
+];
+
+const INTRO_START = { pos: [0, 31.6, -0.1], look: [0, 26.6, -0.1] };
+const INTRO_END   = { pos: [0, 31.6, -0.1], look: [0, 5, 0] };
+const HANDOFF_Z   = -4;               // tail-side drift at handoff
+const NOSE_UP     = new THREE.Vector3(0, 0, 1);   // world +Z = nose
+
+const modeEl = document.getElementById('mode');
+const hintEl = document.getElementById('hint');
+const wpContainer = document.getElementById('waypoints');
+let activeIndex = 0;
+let mode = 'intro';             // 'intro' | 'orbit' | 'look' | 'transition'
+
+/* ------------------- look-mode state (stations) ------------------- */
+const LOOK_SENS = 0.0028;
+const PITCH_LIMIT = 1.4;
+const LEAN_LIMIT = 3;
+const look = { yaw: 0, pitch: 0 };
+let leanOffset = 0;
+let stationBase = new THREE.Vector3();
+const euler = new THREE.Euler(0, 0, 0, 'YXZ');
+
+function applyLook() {
+  euler.set(look.pitch, look.yaw, 0);
+  camera.quaternion.setFromEuler(euler);
+}
+
+function dirToAngles(v) {
+  const len = Math.sqrt(v.x * v.x + v.y * v.y + v.z * v.z) || 1;
+  const nx = v.x / len, ny = v.y / len, nz = v.z / len;
+  return {
+    yaw: Math.atan2(-nx, -nz),
+    pitch: Math.asin(Math.max(-1, Math.min(1, ny))),
+  };
+}
+
+function shortestAngle(target, current) {
+  let d = (target - current) % (Math.PI * 2);
+  if (d > Math.PI) d -= Math.PI * 2;
+  if (d < -Math.PI) d += Math.PI * 2;
+  return current + d;
+}
+
+/* ------------------- waypoint flights ------------------- */
+function flyTo(index) {
+  activeIndex = index;
+  const wp = WAYPOINTS[index];
+  [...wpContainer.children].forEach((b, i) =>
+    b.classList.toggle('active', i === index));
+
+  mode = 'transition';
+  modeEl.textContent = 'MODE: FLYING';
+  controls.enabled = false;
+
+  if (index === 0) {
+    gsap.to(camera.position, {
+      x: wp.pos[0], y: wp.pos[1], z: wp.pos[2],
+      duration: 1.8, ease: 'power2.inOut',
+    });
+    gsap.to(controls.target, {
+      x: wp.look[0], y: wp.look[1], z: wp.look[2],
+      duration: 1.8, ease: 'power2.inOut',
+      onUpdate: () => camera.lookAt(controls.target),
+      onComplete: () => {
+        mode = 'orbit';
+        modeEl.textContent = 'MODE: ORBIT';
+        controls.enabled = true;
+        controls.update();
+      },
+    });
+  } else {
+    stationBase.set(wp.pos[0], wp.pos[1], wp.pos[2]);
+    leanOffset = 0;
+
+    const target = dirToAngles(new THREE.Vector3(
+      wp.look[0] - wp.pos[0],
+      wp.look[1] - wp.pos[1],
+      wp.look[2] - wp.pos[2]
+    ));
+    const startYaw = shortestAngle(target.yaw, look.yaw);
+
+    gsap.to(camera.position, {
+      x: wp.pos[0], y: wp.pos[1], z: wp.pos[2],
+      duration: 1.6, ease: 'power2.inOut',
+    });
+    gsap.to(look, {
+      yaw: startYaw,
+      pitch: target.pitch,
+      duration: 1.6, ease: 'power2.inOut',
+      onUpdate: applyLook,
+      onComplete: () => {
+        mode = 'look';
+        modeEl.textContent = 'MODE: LOOK AROUND';
+      },
+    });
+  }
+}
+
+WAYPOINTS.forEach((wp, i) => {
+  const btn = document.createElement('button');
+  btn.textContent = (i === 0 ? '\u21BA ' : '') + wp.name;
+  btn.addEventListener('click', () => flyTo(i));
+  wpContainer.appendChild(btn);
+});
+
+/* ------------------------------------------------------------------
+   6. INTRO SEQUENCE
+      Top-down over the rotor hub, blades
+      parked, buttons hidden. Scroll raises the throttle; at 100%
+      the buttons appear and the view drifts into orbit mode.
+------------------------------------------------------------------ */
+const introA = new THREE.Vector3(...INTRO_START.pos);
+const introALook = new THREE.Vector3(...INTRO_START.look);
+const introB = new THREE.Vector3(...INTRO_END.pos);
+const introBLook = new THREE.Vector3(...INTRO_END.look);
+const _camPos = new THREE.Vector3();
+const _camLook = new THREE.Vector3();
+
+function updateIntro() {
+  const t = throttle;   // 0..1
+  _camPos.lerpVectors(introA, introB, t);
+  _camLook.lerpVectors(introALook, introBLook, t);
+  camera.position.copy(_camPos);
+
+  // Pin orientation while looking straight down: screen-up = nose.
+  camera.up.copy(NOSE_UP);
+  camera.lookAt(_camLook);
+
+  modeEl.textContent = 'ENGINES: ' + Math.round(throttle * 100) + '%';
+}
+
+updateIntro();
+
+function finishIntro() {
+  throttle = 1;
+  mode = 'transition';
+  modeEl.textContent = 'MODE: ORBIT';
+  hintEl.innerHTML = 'OVERVIEW: DRAG TO ORBIT<br>STATIONS: DRAG TO LOOK AROUND &middot; SCROLL TO LEAN<br>P PRINTS CURRENT VIEW AS A WAYPOINT LINE';
+  wpContainer.classList.add('visible');   // reveal the station buttons
+
+  // Restore the standard up vector, then drift tail-ward out of the
+  // degenerate pole before handing over to OrbitControls.
+  camera.up.set(0, 1, 0);
+  controls.target.copy(introBLook);
+  camera.lookAt(controls.target);
+
+  gsap.to(camera.position, {
+    z: HANDOFF_Z,
+    duration: 1.0, ease: 'power2.inOut',
+    onUpdate: () => camera.lookAt(controls.target),
+    onComplete: () => {
+      mode = 'orbit';
+      controls.enabled = true;
+      controls.update();
+    },
+  });
+}
+
+/* ------------------- unified wheel handling ------------------- */
+canvas.addEventListener('wheel', (e) => {
+  e.preventDefault();
+
+  if (mode === 'intro') {
+    throttle = Math.max(0, Math.min(1, throttle + e.deltaY * 0.0025));
+    updateIntro();
+    if (throttle >= 1) finishIntro();
+
+  } else if (mode === 'look') {
+    leanOffset = Math.max(-LEAN_LIMIT,
+                    Math.min(LEAN_LIMIT, leanOffset - e.deltaY * 0.01));
+    const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+    camera.position.copy(stationBase).addScaledVector(dir, leanOffset);
+  }
+}, { passive: false });
+
+/* ------------------- look-mode drag input ------------------- */
+let dragging = false;
+let lastX = 0, lastY = 0;
+
+canvas.addEventListener('pointerdown', (e) => {
+  if (mode !== 'look') return;
+  dragging = true;
+  lastX = e.clientX;
+  lastY = e.clientY;
+  canvas.setPointerCapture(e.pointerId);
+});
+
+canvas.addEventListener('pointermove', (e) => {
+  if (!dragging || mode !== 'look') return;
+  const dx = e.clientX - lastX;
+  const dy = e.clientY - lastY;
+  lastX = e.clientX;
+  lastY = e.clientY;
+
+  look.yaw += dx * LOOK_SENS;
+  look.pitch = Math.max(-PITCH_LIMIT,
+                Math.min(PITCH_LIMIT, look.pitch + dy * LOOK_SENS));
+  applyLook();
+});
+
+canvas.addEventListener('pointerup', () => { dragging = false; });
+canvas.addEventListener('pointercancel', () => { dragging = false; });
+
+/* ------------------- tuning helper ------------------- */
+const _fwd = new THREE.Vector3();
+window.addEventListener('keydown', (e) => {
+  if (e.key !== 'p' && e.key !== 'P') return;
+  const p = camera.position;
+  _fwd.set(0, 0, -1).applyQuaternion(camera.quaternion);
+  const lookPt = p.clone().addScaledVector(_fwd, 5);
+  const r = (v) => Math.round(v * 10) / 10;
+  console.log(
+    `pos: [${r(p.x)}, ${r(p.y)}, ${r(p.z)}],  look: [${r(lookPt.x)}, ${r(lookPt.y)}, ${r(lookPt.z)}]`
+  );
+});
+
+/* ------------------------------------------------------------------
+   7. RENDER LOOP — rotors ease toward commanded speed.
+      Main: horizontal sweep around world Y.
+      Tail: vertical-plane sweep around world X, ~5x faster.
+------------------------------------------------------------------ */
+const clock = new THREE.Clock();
+
+function animate() {
+  requestAnimationFrame(animate);
+  const dt = clock.getDelta();
+
+  const commanded = throttle * ROTOR_FULL_SPEED;
+  rotorSpeed += (commanded - rotorSpeed) * Math.min(1, dt * 1.2); // spin-up inertia
+
+  if (mainRotorPivot) mainRotorPivot.rotation.y += rotorSpeed * dt;
+  if (tailRotorPivot) tailRotorPivot.rotation.x += rotorSpeed * TAIL_SPEED_MULT * dt;
+
+  if (mode === 'orbit') controls.update();
+  renderer.render(scene, camera);
+}
+animate();
+
+window.addEventListener('resize', () => {
+  camera.aspect = innerWidth / innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(innerWidth, innerHeight);
+});
+</script>
+</body>
+</html>
